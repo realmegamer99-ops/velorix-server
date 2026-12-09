@@ -21,6 +21,12 @@ const RATING_START = 300;                // starting allowed rating difference
 const RATING_PER_SEC = 25;               // the allowed difference grows this much per second of waiting
 const DATA_FILE = process.env.DATA_FILE || "./velorix-data.json";
 const MAX_KNOWN = 5000;
+// ---- anti-cheat limits ----
+const RATE_MAX = 90;                     // match messages per second one rider may send (a real phone sends about 30)
+const MAX_SPEED = 100;                   // metres per second a bike can move (real top speed with boosts is about 55)
+const ARENA_LIMIT = 260;                 // nobody can be farther from the middle than this
+const STRIKES_KICK = 12;                 // this many broken rules within 10 seconds = removed from the server
+const KINDS = { state: 1, crash: 1, ability: 1, emote: 1 };
 
 const queue = [];
 const rooms = new Map();
@@ -105,6 +111,48 @@ function dropOnline(ws) {
     online.get(ws.uid).delete(ws);
     if (online.get(ws.uid).size === 0) online.delete(ws.uid);
   }
+}
+
+// ---------- anti-cheat ----------
+function strike(ws, why) {
+  const now = Date.now();
+  ws.strikes = (ws.strikes || []).filter((t) => now - t < 10000);
+  ws.strikes.push(now);
+  if (ws.strikes.length >= STRIKES_KICK) {
+    console.log("kicked a rider: " + why);
+    send(ws, { t: "kicked", why });
+    ws.terminate();
+  }
+}
+
+// returns true when the message is fine to pass on
+function checkMsg(ws, m) {
+  const now = Date.now();
+  // 1) not too many messages per second
+  if (now - (ws.rateT || 0) >= 1000) { ws.rateT = now; ws.rateN = 0; }
+  ws.rateN = (ws.rateN || 0) + 1;
+  if (ws.rateN > RATE_MAX) { strike(ws, "flood"); return false; }
+  // 2) only known message kinds, with numbers inside
+  const k = String(m.k);
+  if (!KINDS[k]) { strike(ws, "kind"); return false; }
+  for (const v of m.d) if (typeof v !== "number" || !isFinite(v)) { strike(ws, "number"); return false; }
+  if (k === "ability" && (m.d.length < 1 || m.d[0] < 0 || m.d[0] > 5000)) { strike(ws, "ability"); return false; }
+  if (k === "emote" && (m.d.length < 1 || m.d[0] < 0 || m.d[0] > 12)) { strike(ws, "emote"); return false; }
+  if (k === "crash" && m.d.length < 1) return false;
+  if (k === "state") {
+    if (m.d.length < 5) { strike(ws, "state"); return false; }
+    const x = m.d[0], y = m.d[1], z = m.d[2];
+    // 3) inside the arena
+    if (Math.abs(x) > ARENA_LIMIT || Math.abs(z) > ARENA_LIMIT || y < -10 || y > 80) { strike(ws, "outside"); return false; }
+    // 4) not faster than a bike can go (teleport / speed hack)
+    if (ws.lastPos) {
+      const dt = Math.max(0.02, (now - ws.lastPos.t) / 1000);
+      const dist = Math.hypot(x - ws.lastPos.x, z - ws.lastPos.z);
+      if (dist > MAX_SPEED * dt + 10) { strike(ws, "speed"); ws.lastPos = { x: ws.lastPos.x, z: ws.lastPos.z, t: ws.lastPos.t }; return false; }
+    }
+    ws.lastPos = { x, z, t: now };
+  }
+  return true;
 }
 
 // ---------- http ----------
@@ -195,6 +243,7 @@ function endRoomIfEmpty(room) {
 
 function leaveRoom(ws, keepSeat) {
   const room = ws.room;
+  ws.lastPos = null;
   if (!room) return;
   room.members = room.members.filter((m) => m !== ws);
   const pid = ws.pid;
@@ -272,6 +321,7 @@ wss.on("connection", (ws) => {
   ws.uid = null;
   ws.token = null;
   ws.msgs = 0;
+  ws.lastPos = null;
 
   ws.on("pong", () => { ws.alive = true; });
   ws.on("error", () => {});
@@ -290,6 +340,7 @@ wss.on("connection", (ws) => {
     if (m.t === "msg") {          // the fast path: match messages
       if (ws.state !== "room" || !ws.room) return;
       if (!Array.isArray(m.d) || m.d.length > 8) return;
+      if (!checkMsg(ws, m)) return;
       const out = JSON.stringify({ t: "msg", from: ws.pid, k: String(m.k).slice(0, 12), d: m.d });
       for (const other of ws.room.members) {
         if (other !== ws && other.readyState === 1) other.send(out);
