@@ -1,0 +1,23 @@
+# VELORIX server: Singapore, free plan.
+# Put this file in the root of your GitHub repo (next to server.js and package.json).
+# Then in Render: New + > Blueprint > pick this repo > Apply. It makes the whole service for you.
+services:
+  - type: web
+    name: velorix-sg
+    runtime: node
+    region: singapore
+    plan: free
+    branch: main
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      # Optional: fill these in Render after it is created (Environment tab) if you use Upstash / Google
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
