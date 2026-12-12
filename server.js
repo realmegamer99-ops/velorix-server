@@ -605,6 +605,11 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (m.t === "ping") {         // lets the game show your ping
+      try { ws.send(JSON.stringify({ t: "pong", c: m.c })); } catch (e) {}
+      return;
+    }
+
     if (m.t === "msg") {          // the fast path: match messages
       if (ws.state !== "room" || !ws.room) return;
       if (!Array.isArray(m.d) || m.d.length > 8) return;
