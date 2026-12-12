@@ -1,4 +1,4 @@
-// VELORIX server v2
+// VELORIX server v3 (v2 + real CLANS + Google account cloud saves)
 // - matchmaking by rating (close riders are grouped first; the range widens while you wait)
 // - relay of the match messages (each phone simulates its own bike)
 // - reconnect: a rider who loses signal keeps the seat for 20 seconds
@@ -16,6 +16,11 @@ const ROOM_SIZE = 6;
 const MIN_PLAYERS = 2;
 const FILL_WAIT_MS = Number(process.env.FILL_WAIT_MS || 20000);
 const MAX_MSG = 4096;
+const MAX_SAVE = 70000;                  // a cloud save may be this big (only the "acct_save" message)
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";   // optional: only accept Google tokens made for your app
+const KV_URL = process.env.UPSTASH_REDIS_REST_URL || "";        // optional free database so clans and saves survive restarts
+const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || "";
+const CLAN_MAX = 30;
 const GRACE_MS = 20000;                  // how long a lost rider keeps the seat
 const RATING_START = 300;                // starting allowed rating difference
 const RATING_PER_SEC = 25;               // the allowed difference grows this much per second of waiting
@@ -56,7 +61,7 @@ function saveData() {
   fs.writeFile(DATA_FILE, JSON.stringify(db), () => {});
 }
 setInterval(() => { checkWeek(); saveData(); }, 30000);
-process.on("SIGTERM", () => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch (e) {} process.exit(0); });
+process.on("SIGTERM", () => { try { db.clans = clans; fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch (e) {} process.exit(0); });
 
 function validUid(u) { return typeof u === "string" && /^[a-f0-9]{16}$/.test(u); }
 function codeOf(uid) { return uid.slice(0, 8).toUpperCase(); }
@@ -75,7 +80,7 @@ function touchPlayer(uid, info) {
     }
   }
   if (info.name !== undefined) p.name = clean(info.name, 22, p.name);
-  if (info.tag !== undefined) p.tag = cleanTag(info.tag);
+  if (info.tag !== undefined && !p.clanId) p.tag = cleanTag(info.tag);       // a real clan member's tag comes from the clan
   if (info.tier !== undefined) p.tier = Math.max(0, Math.min(6, parseInt(info.tier) || 0));
   if (info.rp !== undefined) {
     const rp = Math.max(0, Math.min(100000, parseInt(info.rp) || 0));
@@ -167,7 +172,7 @@ const server = http.createServer((req, res) => {
   );
 });
 
-const wss = new WebSocketServer({ server, maxPayload: MAX_MSG });
+const wss = new WebSocketServer({ server, maxPayload: MAX_SAVE + 2000 });
 
 function send(ws, obj) {
   if (ws.readyState === 1) ws.send(JSON.stringify(obj));
@@ -291,15 +296,8 @@ function boardRows(kind) {
       .map((p) => ({ n: p.name, g: p.tag, t: p.tier, s: p.weekRp }));
   }
   if (kind === "clan") {
-    const clans = {};
-    for (const p of list) {
-      if (!p.tag || p.rp <= 0) continue;
-      (clans[p.tag] = clans[p.tag] || []).push(p.rp);
-    }
-    return Object.keys(clans).map((tag) => {
-      const arr = clans[tag].sort((a, b) => b - a);
-      return { n: tag, g: tag, t: 0, s: arr.slice(0, 10).reduce((a, b) => a + b, 0), m: arr.length };
-    }).sort((a, b) => b.s - a.s).slice(0, 30);
+    return Object.values(clans).map((c) => ({ n: c.name, g: c.tag, t: 0, s: clanScore(c), m: Object.keys(c.members).length }))
+      .filter((r) => r.s > 0).sort((a, b) => b.s - a.s).slice(0, 30);
   }
   return list.filter((p) => p.rp > 0).sort((a, b) => b.rp - a.rp).slice(0, 50)
     .map((p) => ({ n: p.name, g: p.tag, t: p.tier, s: p.rp }));
@@ -310,6 +308,270 @@ function findByCode(code) {
   if (!/^[a-f0-9]{8}$/.test(code)) return null;
   for (const uid in db.players) if (uid.startsWith(code)) return uid;
   return null;
+}
+
+
+// ======================================================================
+//  CLANS and ACCOUNTS
+// ======================================================================
+const clans = {};                          // id -> clan
+let acctCache = {};                        // account id -> { data, ts, email }
+
+async function kv(cmd) {
+  if (!KV_URL || !KV_TOKEN) return null;
+  try {
+    const r = await fetch(KV_URL, { method: "POST", headers: { Authorization: "Bearer " + KV_TOKEN, "Content-Type": "application/json" }, body: JSON.stringify(cmd) });
+    const j = await r.json();
+    return j.result === undefined ? null : j.result;
+  } catch (e) { console.log("kv error: " + e); return null; }
+}
+
+function saveClan(c) {
+  dirty = true;
+  if (KV_URL) { kv(["SET", "clan:" + c.id, JSON.stringify(c)]); kv(["SADD", "clans", c.id]); }
+}
+function dropClan(c) {
+  delete clans[c.id];
+  dirty = true;
+  if (KV_URL) { kv(["DEL", "clan:" + c.id]); kv(["SREM", "clans", c.id]); }
+}
+
+async function loadClans() {
+  if (KV_URL) {
+    const ids = await kv(["SMEMBERS", "clans"]);
+    if (Array.isArray(ids)) for (const id of ids) {
+      const raw = await kv(["GET", "clan:" + id]);
+      try { const c = JSON.parse(raw); if (c && c.id) clans[c.id] = c; } catch (e) {}
+    }
+    console.log("clans loaded from the database: " + Object.keys(clans).length);
+  } else {
+    for (const c of Object.values(db.clans || {})) clans[c.id] = c;
+  }
+  // make sure every member points at their clan
+  for (const c of Object.values(clans)) for (const uid in c.members) {
+    const p = db.players[uid];
+    if (p) { p.clanId = c.id; p.tag = c.tag; }
+  }
+}
+// without the external database the clans live in the data file
+const _saveData = saveData;
+saveData = function () { db.clans = clans; _saveData(); };
+
+function clanScore(c) {
+  const arr = Object.keys(c.members).map((u) => (db.players[u] ? db.players[u].rp : 0)).sort((a, b) => b - a);
+  return arr.slice(0, 10).reduce((a, b) => a + b, 0);
+}
+function clanRow(c) {
+  return { id: c.id, name: c.name, tag: c.tag, desc: c.desc, open: c.open, members: Object.keys(c.members).length, max: CLAN_MAX, score: clanScore(c), emblem: c.emblem };
+}
+const ROLE_RANK = { leader: 3, officer: 2, member: 1 };
+function clanOf(uid) {
+  const p = db.players[uid];
+  if (!p || !p.clanId) return null;
+  const c = clans[p.clanId];
+  if (!c || !c.members[uid]) { p.clanId = ""; return null; }
+  return c;
+}
+function clanFull(c, uid) {
+  const me = c.members[uid];
+  const members = Object.keys(c.members).map((u) => {
+    const p = db.players[u] || { name: "Rider", rp: 0, tier: 0 };
+    return { code: codeOf(u), name: p.name, rp: p.rp, tier: p.tier, role: c.members[u].role, st: statusOf(u) };
+  }).sort((a, b) => (ROLE_RANK[b.role] - ROLE_RANK[a.role]) || (b.rp - a.rp));
+  const out = Object.assign(clanRow(c), { role: me ? me.role : "member", members, chat: c.chat.slice(-30) });
+  if (me && ROLE_RANK[me.role] >= 2) {
+    out.pending = c.pending.map((u) => { const p = db.players[u] || { name: "Rider", rp: 0, tier: 0 }; return { code: codeOf(u), name: p.name, rp: p.rp, tier: p.tier }; });
+  }
+  return out;
+}
+function uidByCodeIn(c, code) {
+  code = String(code || "").toLowerCase();
+  for (const u in c.members) if (u.startsWith(code)) return u;
+  for (const u of c.pending) if (u.startsWith(code)) return u;
+  return null;
+}
+function setMember(uid, c) {
+  const p = db.players[uid];
+  if (!p) return;
+  p.clanId = c ? c.id : "";
+  p.tag = c ? c.tag : "";
+  dirty = true;
+}
+function pushClan(c, except) {
+  for (const u in c.members) {
+    const set = online.get(u);
+    if (!set) continue;
+    for (const s of set) if (s !== except) send(s, { t: "clan", clan: clanFull(c, u) });
+  }
+}
+function cleanText(v, max) { return String(v || "").replace(/[^\w .!?,'\-]/g, "").trim().slice(0, max); }
+
+async function verifyGoogle(idToken) {
+  const r = await fetch("https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(idToken));
+  if (!r.ok) return null;
+  const j = await r.json();
+  if (!j.sub || (j.exp && Number(j.exp) * 1000 < Date.now() - 60000)) return null;
+  if (GOOGLE_CLIENT_ID && j.aud !== GOOGLE_CLIENT_ID) return null;
+  return { id: crypto.createHash("sha256").update("velorix|" + j.sub).digest("hex").slice(0, 24), email: String(j.email || ""), name: String(j.name || "") };
+}
+
+async function handleExtra(ws, m) {
+  const t = m.t;
+  // ----- accounts -----
+  if (t === "acct_login") {
+    if (typeof m.id_token !== "string" || m.id_token.length > 4000) return;
+    const who = await verifyGoogle(m.id_token);
+    if (!who) { send(ws, { t: "acct_err", why: "Google sign-in could not be checked" }); return; }
+    ws.acct = who.id;
+    ws.acctEmail = who.email;
+    let rec = acctCache[who.id];
+    if (!rec && KV_URL) { try { rec = JSON.parse(await kv(["GET", "acct:" + who.id])); } catch (e) { rec = null; } if (rec) acctCache[who.id] = rec; }
+    send(ws, { t: "acct_ok", email: who.email, name: who.name, has_save: !!rec, ts: rec ? rec.ts : 0, persistent: !!KV_URL });
+    return;
+  }
+  if (t === "acct_save") {
+    if (!ws.acct) { send(ws, { t: "acct_err", why: "not signed in" }); return; }
+    if (typeof m.data !== "string" || m.data.length > MAX_SAVE) { send(ws, { t: "acct_err", why: "save too big" }); return; }
+    const rec = { data: m.data, ts: Date.now(), email: ws.acctEmail };
+    acctCache[ws.acct] = rec;
+    if (KV_URL) await kv(["SET", "acct:" + ws.acct, JSON.stringify(rec)]);
+    else { db.accts = db.accts || {}; db.accts[ws.acct] = rec; dirty = true; }
+    send(ws, { t: "acct_saved", ts: rec.ts });
+    return;
+  }
+  if (t === "acct_load") {
+    if (!ws.acct) { send(ws, { t: "acct_err", why: "not signed in" }); return; }
+    let rec = acctCache[ws.acct] || (db.accts && db.accts[ws.acct]);
+    if (!rec && KV_URL) { try { rec = JSON.parse(await kv(["GET", "acct:" + ws.acct])); } catch (e) { rec = null; } }
+    send(ws, { t: "acct_data", data: rec ? rec.data : "", ts: rec ? rec.ts : 0 });
+    return;
+  }
+  // ----- clans -----
+  const uid = m.uid;
+  if (!validUid(uid)) return;
+  if (!ws.uid) addOnline(ws, uid);
+  touchPlayer(uid, { name: m.pname });
+  const err = (why) => send(ws, { t: "clan_err", why });
+  const mine = clanOf(uid);
+
+  if (t === "clan_info") {
+    send(ws, { t: "clan", clan: mine ? clanFull(mine, uid) : null });
+  } else if (t === "clan_search") {
+    const q = cleanText(m.q, 16).toLowerCase();
+    let list = Object.values(clans);
+    if (q) list = list.filter((c) => c.name.toLowerCase().includes(q) || c.tag.toLowerCase() === q);
+    list = list.map(clanRow).sort((a, b) => b.score - a.score).slice(0, 25);
+    send(ws, { t: "clan_list", rows: list, q });
+  } else if (t === "clan_create") {
+    if (mine) return err("You are already in a clan. Leave it first.");
+    const name = cleanText(m.name, 16);
+    const tag = cleanTag(m.tag);
+    if (name.length < 3) return err("The clan name needs at least 3 letters.");
+    if (tag.length < 2) return err("The tag needs 2 to 4 letters or numbers.");
+    for (const c of Object.values(clans)) {
+      if (c.tag === tag) return err("That tag is taken.");
+      if (c.name.toLowerCase() === name.toLowerCase()) return err("That name is taken.");
+    }
+    const id = crypto.randomBytes(5).toString("hex");
+    const c = { id, name, tag, desc: cleanText(m.desc, 60), open: m.open !== false, emblem: Math.max(0, Math.min(7, parseInt(m.emblem) || 0)),
+      created: Date.now(), members: {}, pending: [], chat: [] };
+    c.members[uid] = { role: "leader", joined: Date.now() };
+    clans[id] = c;
+    setMember(uid, c);
+    saveClan(c);
+    send(ws, { t: "clan", clan: clanFull(c, uid), created: true });
+  } else if (t === "clan_join") {
+    if (mine) return err("You are already in a clan.");
+    const c = clans[String(m.id)];
+    if (!c) return err("That clan no longer exists.");
+    if (Object.keys(c.members).length >= CLAN_MAX) return err("That clan is full.");
+    if (c.open) {
+      c.members[uid] = { role: "member", joined: Date.now() };
+      c.chat.push({ n: "", t: (db.players[uid] ? db.players[uid].name : "A rider") + " joined the clan", ts: Date.now(), sys: true });
+      setMember(uid, c);
+      saveClan(c);
+      send(ws, { t: "clan", clan: clanFull(c, uid), joined: true });
+      pushClan(c, ws);
+    } else {
+      if (!c.pending.includes(uid)) c.pending.push(uid);
+      if (c.pending.length > 40) c.pending.shift();
+      saveClan(c);
+      send(ws, { t: "clan_pending", name: c.name });
+      pushClan(c, null);
+    }
+  } else if (t === "clan_leave") {
+    if (!mine) return send(ws, { t: "clan", clan: null });
+    delete mine.members[uid];
+    setMember(uid, null);
+    const left = Object.keys(mine.members);
+    if (left.length === 0) { dropClan(mine); }
+    else {
+      if (!left.some((u) => mine.members[u].role === "leader")) {
+        left.sort((a, b) => (ROLE_RANK[mine.members[b].role] - ROLE_RANK[mine.members[a].role]) || (mine.members[a].joined - mine.members[b].joined));
+        mine.members[left[0]].role = "leader";
+      }
+      mine.chat.push({ n: "", t: (db.players[uid] ? db.players[uid].name : "A rider") + " left the clan", ts: Date.now(), sys: true });
+      saveClan(mine);
+      pushClan(mine, null);
+    }
+    send(ws, { t: "clan", clan: null, left: true });
+  } else if (t === "clan_kick" || t === "clan_role" || t === "clan_accept" || t === "clan_deny") {
+    if (!mine) return err("You are not in a clan.");
+    const my = mine.members[uid].role;
+    if (ROLE_RANK[my] < 2) return err("Only leaders and officers can do that.");
+    const target = uidByCodeIn(mine, m.code);
+    if (!target) return err("That rider was not found.");
+    if (t === "clan_accept" || t === "clan_deny") {
+      mine.pending = mine.pending.filter((u) => u !== target);
+      if (t === "clan_accept") {
+        const tp = db.players[target];
+        if (tp && !clanOf(target) && Object.keys(mine.members).length < CLAN_MAX) {
+          mine.members[target] = { role: "member", joined: Date.now() };
+          setMember(target, mine);
+          mine.chat.push({ n: "", t: tp.name + " joined the clan", ts: Date.now(), sys: true });
+        }
+      }
+    } else if (t === "clan_kick") {
+      if (!mine.members[target] || target === uid) return err("You cannot do that.");
+      if (ROLE_RANK[mine.members[target].role] >= ROLE_RANK[my]) return err("You cannot remove someone of your rank or higher.");
+      delete mine.members[target];
+      setMember(target, null);
+      mine.chat.push({ n: "", t: (db.players[target] ? db.players[target].name : "A rider") + " was removed", ts: Date.now(), sys: true });
+      const set = online.get(target);
+      if (set) for (const s of set) send(s, { t: "clan", clan: null, kicked: true });
+    } else if (t === "clan_role") {
+      if (my !== "leader") return err("Only the leader can change roles.");
+      if (!mine.members[target] || target === uid) return err("You cannot do that.");
+      const role = m.role === "officer" ? "officer" : (m.role === "leader" ? "leader" : "member");
+      if (role === "leader") { mine.members[uid].role = "officer"; }
+      mine.members[target].role = role;
+    }
+    saveClan(mine);
+    send(ws, { t: "clan", clan: clanFull(mine, uid) });
+    pushClan(mine, ws);
+  } else if (t === "clan_edit") {
+    if (!mine) return err("You are not in a clan.");
+    if (mine.members[uid].role !== "leader") return err("Only the leader can edit the clan.");
+    if (m.desc !== undefined) mine.desc = cleanText(m.desc, 60);
+    if (m.open !== undefined) mine.open = !!m.open;
+    if (m.emblem !== undefined) mine.emblem = Math.max(0, Math.min(7, parseInt(m.emblem) || 0));
+    saveClan(mine);
+    send(ws, { t: "clan", clan: clanFull(mine, uid) });
+    pushClan(mine, ws);
+  } else if (t === "clan_chat") {
+    if (!mine) return err("You are not in a clan.");
+    const text = cleanText(m.text, 80);
+    if (!text) return;
+    const now = Date.now();
+    if (now - (ws.lastChat || 0) < 700) return;
+    ws.lastChat = now;
+    const p = db.players[uid];
+    mine.chat.push({ n: p ? p.name : "Rider", t: text, ts: now });
+    if (mine.chat.length > 40) mine.chat.shift();
+    saveClan(mine);
+    send(ws, { t: "clan", clan: clanFull(mine, uid) });
+    pushClan(mine, ws);
+  }
 }
 
 wss.on("connection", (ws) => {
@@ -334,8 +596,14 @@ wss.on("connection", (ws) => {
 
   ws.on("message", (data) => {
     let m;
+    if (data.length > MAX_MSG && !(data.length <= MAX_SAVE + 2000 && data.toString().indexOf('"acct_save"') > -1)) return;
     try { m = JSON.parse(data.toString()); } catch (e) { return; }
     if (!m || typeof m !== "object") return;
+
+    if (typeof m.t === "string" && (m.t.startsWith("clan_") || m.t.startsWith("acct_"))) {
+      handleExtra(ws, m).catch((e) => console.log("extra error: " + e));
+      return;
+    }
 
     if (m.t === "msg") {          // the fast path: match messages
       if (ws.state !== "room" || !ws.room) return;
@@ -429,4 +697,4 @@ setInterval(() => {
   }
 }, 25000);
 
-server.listen(PORT, () => console.log("VELORIX server v2 listening on port " + PORT));
+loadClans().then(() => server.listen(PORT, () => console.log("VELORIX server v3 listening on port " + PORT)));
