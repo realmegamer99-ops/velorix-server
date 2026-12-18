@@ -1,4 +1,4 @@
-// VELORIX server v3 (v2 + real CLANS + Google account cloud saves)
+// VELORIX server v4 (v3 + FRIENDS ROOMS with a 5-letter code that works anywhere in the world)
 // - matchmaking by rating (close riders are grouped first; the range widens while you wait)
 // - relay of the match messages (each phone simulates its own bike)
 // - reconnect: a rider who loses signal keeps the seat for 20 seconds
@@ -33,6 +33,9 @@ const ARENA_LIMIT = 260;                 // nobody can be farther from the middl
 const STRIKES_KICK = 12;                 // this many broken rules within 10 seconds = removed from the server
 const KINDS = { state: 1, crash: 1, ability: 1, emote: 1 };
 
+const LOBBY_MAX = 8;                     // riders in one friends room
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";     // no 0/O/1/I: easy to read out loud
+const lobbies = new Map();               // room code -> { code, host, members, nextPid }
 const queue = [];
 const rooms = new Map();
 const ghosts = new Map();                // token -> { room, pid, timer, name }
@@ -164,10 +167,11 @@ function checkMsg(ws, m) {
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
   res.end(
-    "VELORIX server v2 is running\n" +
+    "VELORIX server v4 is running\n" +
     "players connected: " + wss.clients.size + "\n" +
     "searching: " + queue.length + "\n" +
     "matches running: " + rooms.size + "\n" +
+    "friends rooms waiting: " + lobbies.size + "\n" +
     "known riders: " + Object.keys(db.players).length + "\n"
   );
 });
@@ -198,7 +202,7 @@ function groupFor(anchor, now) {
     .slice(0, ROOM_SIZE);
 }
 
-function startRoom(list) {
+function startRoom(list, opts) {
   const room = { id: nextRoomId++, members: list, ghosts: 0 };
   rooms.set(room.id, room);
   const players = {};
@@ -208,10 +212,15 @@ function startRoom(list) {
     ws.room = room;
     ws.state = "room";
     ws.token = crypto.randomBytes(8).toString("hex");
+    ws.lobby = null;
     players[ws.pid] = { name: ws.info.name, skin: ws.info.skin, tier: ws.info.tier };
   });
   const seed = Math.floor(Math.random() * 1000000);
-  for (const ws of list) send(ws, { t: "start", you: ws.pid, players, room: room.id, seed, token: ws.token });
+  for (const ws of list) {
+    const msg = { t: "start", you: ws.pid, players, room: room.id, seed, token: ws.token };
+    if (opts && opts.rules) { msg.cfg = opts.rules; msg.friends = true; }
+    send(ws, msg);
+  }
   console.log("match " + room.id + " started with " + list.length + " riders");
 }
 
@@ -236,6 +245,51 @@ function sendQueue() {
     if (groupFor(anchor, now).length >= MIN_PLAYERS) left = Math.max(0, Math.ceil((FILL_WAIT_MS - (now - anchor.queuedAt)) / 1000));
   }
   for (const ws of queue) send(ws, { t: "queue", n: queue.length, need: ROOM_SIZE, left });
+}
+
+// ---------- friends rooms (join with a code, from anywhere) ----------
+function newCode() {
+  for (let tries = 0; tries < 50; tries++) {
+    let c = "";
+    for (let i = 0; i < 5; i++) c += CODE_CHARS[crypto.randomInt(CODE_CHARS.length)];
+    if (!lobbies.has(c)) return c;
+  }
+  return null;
+}
+function infoFrom(m) {
+  return { name: clean(m.name, 22, "Rider"), skin: clean(m.skin, 20, "classic"), tier: Math.max(0, Math.min(6, parseInt(m.tier) || 0)), rp: Math.max(0, Math.min(100000, parseInt(m.rp) || 0)) };
+}
+function sendLobby(l) {
+  const players = {};
+  for (const m of l.members) players[m.lpid] = { name: m.info.name, skin: m.info.skin, tier: m.info.tier };
+  for (const m of l.members) send(m, { t: "lobby", code: l.code, you: m.lpid, host: l.host.lpid, players });
+}
+function leaveLobby(ws) {
+  const l = ws.lobby;
+  if (!l) return;
+  ws.lobby = null;
+  if (ws.state === "lobby") ws.state = "idle";
+  l.members = l.members.filter((m) => m !== ws);
+  if (l.host === ws) {                       // the host left: the room closes
+    for (const m of l.members) { m.lobby = null; if (m.state === "lobby") m.state = "idle"; send(m, { t: "room_closed" }); }
+    lobbies.delete(l.code);
+  } else if (l.members.length === 0) lobbies.delete(l.code);
+  else sendLobby(l);
+}
+function cleanRules(r) {
+  const out = {};
+  if (!r || typeof r !== "object") return out;
+  for (const k of Object.keys(r).slice(0, 30)) {
+    if (!/^[a-z_0-9]{1,24}$/.test(k)) continue;
+    const v = r[k];
+    if (typeof v === "number" && isFinite(v)) out[k] = v;
+    else if (typeof v === "boolean") out[k] = v;
+    else if (typeof v === "string") out[k] = v.slice(0, 24);
+  }
+  return out;
+}
+function registerRider(ws, m) {
+  if (validUid(m.uid)) { addOnline(ws, m.uid); touchPlayer(m.uid, { name: ws.info.name, tag: m.tag, tier: ws.info.tier, rp: m.rp }); }
 }
 
 // ---------- rooms, leaving and reconnecting ----------
@@ -589,6 +643,7 @@ wss.on("connection", (ws) => {
   ws.on("error", () => {});
   ws.on("close", () => {
     removeFromQueue(ws);
+    leaveLobby(ws);
     leaveRoom(ws, true);          // keeps the seat for a short time in case it was only lost signal
     dropOnline(ws);
     sendQueue();
@@ -628,6 +683,37 @@ wss.on("connection", (ws) => {
       ws.queuedAt = Date.now();
       queue.push(ws);
       tryStart();
+    } else if (m.t === "room_create") {
+      if (ws.state !== "idle") return;
+      const code = newCode();
+      if (!code) { send(ws, { t: "room_err", why: "The server is busy. Try again." }); return; }
+      ws.info = infoFrom(m);
+      registerRider(ws, m);
+      const l = { code, host: ws, members: [ws], nextPid: 2 };
+      ws.lpid = 1;
+      ws.lobby = l;
+      ws.state = "lobby";
+      lobbies.set(code, l);
+      sendLobby(l);
+    } else if (m.t === "room_join") {
+      if (ws.state !== "idle") return;
+      const code = String(m.code || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
+      const l = lobbies.get(code);
+      if (!l) { send(ws, { t: "room_err", why: "No room with the code " + code + ".\nCheck the letters, or ask your friend to create the room again." }); return; }
+      if (l.members.length >= LOBBY_MAX) { send(ws, { t: "room_err", why: "That room is full." }); return; }
+      ws.info = infoFrom(m);
+      registerRider(ws, m);
+      ws.lpid = l.nextPid++;
+      ws.lobby = l;
+      ws.state = "lobby";
+      l.members.push(ws);
+      sendLobby(l);
+    } else if (m.t === "room_start") {
+      const l = ws.lobby;
+      if (!l || l.host !== ws) return;
+      if (l.members.length < MIN_PLAYERS) { send(ws, { t: "room_note", why: "You need at least 2 players to start." }); return; }
+      lobbies.delete(l.code);
+      startRoom(l.members.slice(), { rules: cleanRules(m.rules) });
     } else if (m.t === "cancel") {
       if (ws.state === "queue") {
         removeFromQueue(ws);
@@ -636,6 +722,7 @@ wss.on("connection", (ws) => {
       }
     } else if (m.t === "leave") {
       removeFromQueue(ws);
+      leaveLobby(ws);
       leaveRoom(ws, false);
       ws.state = "idle";
       sendQueue();
@@ -685,7 +772,8 @@ wss.on("connection", (ws) => {
       if (!uid || !online.has(uid)) return;
       const from = db.players[ws.uid] ? db.players[ws.uid].name : "A friend";
       const ip = String(m.ip || "").replace(/[^0-9.]/g, "").slice(0, 15);
-      for (const s of online.get(uid)) send(s, { t: "invite", from, ip, code: codeOf(ws.uid) });
+      const room = String(m.room || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
+      for (const s of online.get(uid)) send(s, { t: "invite", from, ip, room, code: codeOf(ws.uid) });
     }
   });
 });
@@ -702,4 +790,4 @@ setInterval(() => {
   }
 }, 25000);
 
-loadClans().then(() => server.listen(PORT, () => console.log("VELORIX server v3 listening on port " + PORT)));
+loadClans().then(() => server.listen(PORT, () => console.log("VELORIX server v4 listening on port " + PORT)));
