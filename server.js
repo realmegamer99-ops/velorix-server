@@ -203,7 +203,7 @@ function groupFor(anchor, now) {
 }
 
 function startRoom(list, opts) {
-  const room = { id: nextRoomId++, members: list, ghosts: 0 };
+  const room = { id: nextRoomId++, members: list, ghosts: 0, rules: (opts && opts.rules) ? opts.rules : null, votes: new Set() };
   rooms.set(room.id, room);
   const players = {};
   list.forEach((ws, i) => {
@@ -292,6 +292,24 @@ function registerRider(ws, m) {
   if (validUid(m.uid)) { addOnline(ws, m.uid); touchPlayer(m.uid, { name: ws.info.name, tag: m.tag, tier: ws.info.tier, rp: m.rp }); }
 }
 
+// friends rooms: when every rider still in the room votes REMATCH, the same room plays again (new map seed)
+function checkRematch(room) {
+  if (!room.rules) return;
+  const ids = [...room.votes];
+  for (const m of room.members) send(m, { t: "rvote", ids });
+  if (room.members.length < 2 || room.votes.size === 0) return;
+  for (const m of room.members) if (!room.votes.has(m.pid)) return;
+  room.votes = new Set();
+  const players = {};
+  for (const m of room.members) players[m.pid] = { name: m.info.name, skin: m.info.skin, tier: m.info.tier };
+  const seed = Math.floor(Math.random() * 1000000);
+  for (const m of room.members) {
+    m.lastPos = null;
+    send(m, { t: "start", you: m.pid, players, room: room.id, seed, token: m.token, cfg: room.rules, friends: true });
+  }
+  console.log("rematch in room " + room.id);
+}
+
 // ---------- rooms, leaving and reconnecting ----------
 function endRoomIfEmpty(room) {
   if (room.members.length === 0 && room.ghosts === 0) {
@@ -307,6 +325,7 @@ function leaveRoom(ws, keepSeat) {
   room.members = room.members.filter((m) => m !== ws);
   const pid = ws.pid;
   const token = ws.token;
+  if (room.votes) room.votes.delete(pid);
   ws.room = null;
   ws.pid = 0;
   ws.state = "idle";
@@ -325,6 +344,7 @@ function leaveRoom(ws, keepSeat) {
     for (const m of room.members) send(m, { t: "left", id: pid });
     endRoomIfEmpty(room);
   }
+  if (room.rules && room.members.length > 0) checkRematch(room);      // the others may all have voted already
 }
 
 function resume(ws, token) {
@@ -714,6 +734,11 @@ wss.on("connection", (ws) => {
       if (l.members.length < MIN_PLAYERS) { send(ws, { t: "room_note", why: "You need at least 2 players to start." }); return; }
       lobbies.delete(l.code);
       startRoom(l.members.slice(), { rules: cleanRules(m.rules) });
+    } else if (m.t === "rematch") {
+      const r = ws.room;
+      if (!r || !r.rules || ws.state !== "room") return;
+      r.votes.add(ws.pid);
+      checkRematch(r);
     } else if (m.t === "cancel") {
       if (ws.state === "queue") {
         removeFromQueue(ws);
